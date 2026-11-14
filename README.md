@@ -23,7 +23,7 @@ A small custom mesh for battery powered nodes on the nRF54L15, using Bluetooth C
 
 ### Hardware progress: radio link
 
-Two boards are exchanging packets, with no transmit errors in this run (RSSI around -58 dBm).
+Two boards set to node_id 0 and node_id 1 are exchanging packets, with no transmit errors in this run (RSSI around -58 dBm).
 
 ![Two-board radio link test showing packet counts and RSSI](assets/radio-link-test.png)
 
