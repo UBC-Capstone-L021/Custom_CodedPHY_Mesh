@@ -3,6 +3,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/printk.h>
 
+#include "node_id.h"
 #include "radio.h"
 
 /* Step 1 test only: every board sends a counter once a second and prints what it hears. */
@@ -21,6 +22,12 @@ int main(void)
 {
 	uint32_t count = 0;
 	int err;
+
+	err = node_id_init();
+	if (err) {
+		printk("node_id_init failed: %d\n", err);
+	}
+	printk("node id: %u\n", node_id_get());
 
 	err = radio_init(on_rx);
 	if (err) {
