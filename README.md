@@ -45,14 +45,20 @@ Two boards set to node_id 0 and node_id 1 are exchanging packets, with no transm
 
 ```
 src/
-  main.c         Start-up. Currently holds the step 1 radio test.
-  radio.c/.h     The only code that touches the radio hardware.
-  node_id.c/.h   Node ID, loaded from and saved to flash.
-  shell_cmds.c   Commands typed over USB serial.
-prj.conf         Build configuration.
+  app/
+    main.c            Start-up.
+    shell_cmds.c      Commands typed over USB serial (`id`, `show`).
+  radio/
+    radio.c/.h        The only code that touches the radio hardware.
+  mesh/
+    mesh.c/.h         Per-node table and the bundles that spread it.
+    node_id.c/.h      Node ID, loaded from and saved to flash.
+  test/
+    test_weights.c/.h Fake weight readings, test only.
+prj.conf              Build configuration.
 ```
 
-Planned: `mesh.c` (table, bundles, commands), `sync.c` (slots), `test_weights.c` (fake readings).
+Planned: `mesh/sync.c` (slots).
 
 ```
 main.c / shell
