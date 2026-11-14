@@ -13,13 +13,19 @@ A small custom mesh for battery powered nodes on the nRF54L15, using Bluetooth C
 
 | Step | What | State |
 |---|---|---|
-| 1 | Radio layer: send and receive raw Coded PHY packets | Written, builds. Not yet run on hardware. |
-| 2 | Node ID stored in flash, `id` shell commands | Written, builds. Not yet run on hardware. |
+| 1 | Radio layer: send and receive raw Coded PHY packets | Written, builds, runs on hardware. |
+| 2 | Node ID stored in flash, `id` shell commands | Written, builds, runs on hardware. |
 | 3 | Per-node table, bundles, fake weights (unsynced) | Next |
 | 4 | Relay tester (`block <id>`) | Planned |
 | 5 | Time slots and sync | Planned |
 | 6 | Commands with acknowledgement | Planned |
 | 7 | Channel hopping | Planned |
+
+### Hardware progress: radio link
+
+Two boards are exchanging packets, with no transmit errors in this run (RSSI around -58 dBm).
+
+![Two-board radio link test showing packet counts and RSSI](assets/radio-link-test.png)
 
 ## Design decisions
 
