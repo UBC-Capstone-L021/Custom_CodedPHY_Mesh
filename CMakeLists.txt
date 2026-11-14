@@ -3,4 +3,17 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 
 project(custom_mesh)
 
-target_sources(app PRIVATE src/main.c)
+target_include_directories(app PRIVATE
+  src/radio
+  src/mesh
+  src/test
+)
+
+target_sources(app PRIVATE
+  src/app/main.c
+  src/app/shell_cmds.c
+  src/radio/radio.c
+  src/mesh/mesh.c
+  src/mesh/node_id.c
+  src/test/test_weights.c
+)

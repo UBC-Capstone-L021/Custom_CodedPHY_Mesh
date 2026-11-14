@@ -40,7 +40,7 @@ static void bundle_body_add(uint8_t id, uint8_t *buf)
 
 	// All 7 bytes for this node id
 
-	buf[index] = table[id].row.counter;
+	buf[index]     = table[id].row.counter;
 	buf[index + 1] = table[id].row.weight0;
 	buf[index + 2] = table[id].row.weight1;
 	buf[index + 3] = table[id].row.weight2;
