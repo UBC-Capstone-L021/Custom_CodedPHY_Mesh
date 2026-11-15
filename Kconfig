@@ -1,0 +1,5 @@
+config RELAY_TEST
+	bool "Relay testing tools: block, via column, packet trace. Testing only."
+	default n
+
+source "Kconfig.zephyr"

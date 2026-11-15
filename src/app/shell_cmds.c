@@ -2,10 +2,12 @@
 
 #include <stdlib.h>
 
+#include <zephyr/kernel.h>
 #include <zephyr/shell/shell.h>
 
 #include "mesh.h"
 #include "node_id.h"
+#include "relay_test.h" /* Relay testing only. Empty when CONFIG_RELAY_TEST=n. */
 
 static int cmd_id(const struct shell *sh, size_t argc, char **argv)
 {
@@ -53,9 +55,12 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_id,
 
 SHELL_CMD_REGISTER(id, &sub_id, "Show this board's ID", cmd_id);
 
-static int cmd_show(const struct shell *sh, size_t argc, char **argv)
+#define SHOW_REPEATS 5 /* `show` prints the table this many times, one second apart */
+
+static void show_table(const struct shell *sh)
 {
-	shell_print(sh, " id  weight(g)  batt  count  age(ms)");
+	shell_print(sh, " id  weight(g)  batt  count  age(ms)%s",
+				IS_ENABLED(CONFIG_RELAY_TEST) ? "     via  rssi" : "");
 
 	for (uint8_t id = 0; id < NODE_MAX_NODES; id++)
 	{
@@ -71,8 +76,30 @@ static int cmd_show(const struct shell *sh, size_t argc, char **argv)
 							(uint32_t)row.weight1 << 8  |
 							(uint32_t)row.weight0;
 
-		shell_print(sh, "%3u  %9d  %4u  %5u  %7u%s", id, (int)weight_g, row.battery_pct,
-					row.counter, age_ms, age_ms > MESH_STALE_MS ? "  STALE" : "");
+		// Relay testing only, both stay empty when it is off
+		char via[8] = "";
+		char rssi[8] = "";
+		relay_test_via_str(id, via, sizeof(via));
+		relay_test_rssi_str(id, rssi, sizeof(rssi));
+
+		shell_print(sh, "%3u  %9d  %4u  %5u  %7u  %6s  %4s%s", id, (int)weight_g,
+					row.battery_pct, row.counter, age_ms, via, rssi,
+					age_ms > MESH_STALE_MS ? "  STALE" : "");
+	}
+}
+
+static int cmd_show(const struct shell *sh, size_t argc, char **argv)
+{
+	// Live view: the shell is busy until the last table is printed
+	for (int i = 0; i < SHOW_REPEATS; ++i)
+	{
+		if (i > 0)
+		{
+			k_sleep(K_SECONDS(1));
+			shell_print(sh, "");
+		}
+
+		show_table(sh);
 	}
 
 	return 0;

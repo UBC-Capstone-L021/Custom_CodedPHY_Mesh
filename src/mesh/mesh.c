@@ -7,6 +7,7 @@
 
 #include "mesh.h"
 #include "radio.h"
+#include "relay_test.h" /* Relay testing only. Empty when CONFIG_RELAY_TEST=n. */
 
 /* Step 3 only: no slots yet, so each board sends at a slightly random moment. */
 #define SEND_PERIOD_MS 200
@@ -154,6 +155,7 @@ static void bundle_merge(const uint8_t *buf, uint8_t len)
 		if (row_is_newer(i, &incoming))
 		{
 			row_store(i, &incoming); // Also sets known and restarts the stale timer
+			relay_test_learned(i, sender_id); // Relay testing only
 		}
 	}
 }
@@ -162,7 +164,11 @@ static void bundle_merge(const uint8_t *buf, uint8_t len)
 
 static void on_rx(const uint8_t *data, uint8_t len, int8_t rssi_dbm)
 {
-	ARG_UNUSED(rssi_dbm);
+	// Relay testing only: drop packets from a blocked sender
+	if (relay_test_rx(data, len, rssi_dbm))
+	{
+		return;
+	}
 
 	/* Already in the radio interrupt, so nothing else touches the table. */
 	bundle_merge(data, len);

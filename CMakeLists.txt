@@ -17,3 +17,6 @@ target_sources(app PRIVATE
   src/mesh/node_id.c
   src/test/test_weights.c
 )
+
+# Relay testing only. Off when CONFIG_RELAY_TEST=n in prj.conf.
+target_sources_ifdef(CONFIG_RELAY_TEST app PRIVATE src/test/relay_test.c)
