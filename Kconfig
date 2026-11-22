@@ -1,5 +1,9 @@
 config RELAY_TEST
-	bool "Relay testing tools: block, via column, packet trace. Testing only."
+	bool "Relay testing tools: block, via and rssi columns. Testing only."
+	default n
+
+config SYNC_TEST
+	bool "Sync testing tools: the rx command that counts received bundles. Testing only."
 	default n
 
 source "Kconfig.zephyr"

@@ -8,10 +8,8 @@
 #include "mesh.h"
 #include "radio.h"
 #include "relay_test.h" /* Relay testing only. Empty when CONFIG_RELAY_TEST=n. */
-
-/* Step 3 only: no slots yet, so each board sends at a slightly random moment. */
-#define SEND_PERIOD_MS 200
-#define SEND_JITTER_MS 100
+#include "sync.h"
+#include "sync_test.h" /* Sync testing only. Empty when CONFIG_SYNC_TEST=n. */
 
 BUILD_ASSERT(MESH_BUNDLE_LEN <= RADIO_MAX_PAYLOAD);
 BUILD_ASSERT(NODE_MAX_NODES <= 16, "the bundle bitmap is 2 bytes");
@@ -154,6 +152,9 @@ static void bundle_merge(const uint8_t *buf, uint8_t len)
 
 		if (row_is_newer(i, &incoming))
 		{
+			// Sync testing only: must see the old row before it is replaced
+			sync_test_reading(i, table[i].known, table[i].row.counter, incoming.counter);
+
 			row_store(i, &incoming); // Also sets known and restarts the stale timer
 			relay_test_learned(i, sender_id); // Relay testing only
 		}
@@ -164,10 +165,20 @@ static void bundle_merge(const uint8_t *buf, uint8_t len)
 
 static void on_rx(const uint8_t *data, uint8_t len, int8_t rssi_dbm)
 {
+	// Taken first, so it is as close as possible to the end of the packet
+	int64_t rx_end_us = sync_now_us();
+
 	// Relay testing only: drop packets from a blocked sender
 	if (relay_test_rx(data, len, rssi_dbm))
 	{
 		return;
+	}
+
+	// Only a real bundle from a valid sender may set our timing
+	if (len == MESH_BUNDLE_LEN && data[0] < NODE_MAX_NODES)
+	{
+		sync_on_rx(data[0], rx_end_us);
+		sync_test_heard(data[0]); // Sync testing only
 	}
 
 	/* Already in the radio interrupt, so nothing else touches the table. */
@@ -221,7 +232,6 @@ static struct k_thread mesh_thread;
 static void mesh_thread_fn(void *p1, void *p2, void *p3)
 {
 	static uint8_t buf[MESH_BUNDLE_LEN];
-	uint32_t rnd = k_cycle_get_32();
 	unsigned int key;
 	uint8_t len;
 
@@ -236,24 +246,34 @@ static void mesh_thread_fn(void *p1, void *p2, void *p3)
 			continue;
 		}
 
+		/* Sleep until our slot. sync.c decides when that is. */
+		k_sleep(K_TIMEOUT_ABS_US(sync_next_slot_us()));
+
+		if (!sync_may_send())
+		{
+			continue; /* Quiet for now: keep listening, try again next frame. */
+		}
+
 		key = irq_lock();
 		len = bundle_build(buf);
 		irq_unlock(key);
 
 		if (len == MESH_BUNDLE_LEN)
 		{
-			radio_send(buf, len);
-		}
+			int err = radio_send(buf, len);
 
-		/* Cheap pseudo-random wait so two boards do not keep colliding. */
-		rnd = (rnd + id + 1) * 1103515245u + 12345u;
-		k_sleep(K_MSEC(SEND_PERIOD_MS + (rnd >> 16) % SEND_JITTER_MS));
+			sync_test_sent(err == 0); // Sync testing only
+		}
 	}
 }
 
 int mesh_init(void)
 {
-	int err = radio_init(on_rx);
+	int err;
+
+	sync_init(); /* Before the radio starts, so the first packet finds it ready. */
+
+	err = radio_init(on_rx);
 
 	if (err)
 	{

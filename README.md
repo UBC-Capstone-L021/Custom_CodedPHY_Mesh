@@ -1,23 +1,127 @@
 # Raw Coded PHY
 
-A small custom mesh for battery powered nodes on the nRF54L15, using Bluetooth Coded PHY (125 kbps) for range. It drives the radio directly, with no Bluetooth stack.
+A small custom mesh for battery powered scale nodes on the nRF54L15.
 
-## Goal
+- Up to 16 nodes run the same firmware. Node 0 is the receiver, where you read everything.
+- Every node takes a weight reading each second. The receiver gets it directly, or through other nodes if it is too far away.
+- It uses the long-range radio mode from Bluetooth (Coded PHY, 125 kbps), but it is **not Bluetooth**. There is no Bluetooth stack: our code talks to the radio chip itself.
 
-- Many nodes (designed for 16) run the same firmware. One of them, ID 0, is the receiver.
-- Every node sends a data reading each second. The receiver gets it directly or through other nodes, within about 1 s over up to 5 hops (1 km at 200 m per hop). A node with no update for 5 s is shown as stale.
-- The receiver can send commands to one chosen node and gets an acknowledgement back.
-- Any node, including the receiver, may move.
+Target: about 1 s from node to receiver over up to 5 hops (1 km at 200 m per hop). Any node may move.
 
-## How the mesh works
+## The layers
 
-There are no routes and no addresses. Every node keeps the same small table and keeps telling its neighbours what is in it.
+Each layer only talks to the one below it.
 
-1. **Every node holds a table with one row per node** (16 rows). A row is that node's latest reading: a counter, the weight, the battery level and an ack byte.
-2. **A node only ever writes its own row.** Once a second it takes a new reading and adds 1 to its counter.
-3. **About five times a second each node broadcasts its whole table** in one packet, called a bundle.
-4. **Whoever hears a bundle compares it row by row with its own table.** A row with a higher counter is newer, so it replaces the stored one. A node never accepts its own row from someone else.
-5. **Newer rows therefore spread one hop per bundle** until every node has them. A node that is out of range of the receiver is still seen, because the nodes in between pass its row along.
+```mermaid
+flowchart TD
+    A["Shell and main<br/>commands you type, start-up"] --> B["Mesh<br/>what the bytes mean, who sends when"]
+    B --> C["radio.c<br/>send a packet, receive a packet"]
+    C --> D["Radio chip<br/>long-range coding, checksum, antenna"]
+```
+
+## 1. The radio layer
+
+`radio.c` is our hardware abstraction layer: it is the only file that touches the radio, and it hides the chip behind three things.
+
+| Call | What it does |
+|---|---|
+| `radio_init(cb)` | Starts the crystal clock, sets up the radio, starts listening. |
+| `radio_send(data, len)` | Stops listening, sends one packet (up to 200 bytes), listens again. Takes a few ms. |
+| `cb(data, len, rssi)` | Our function that the radio calls for every packet that arrives undamaged. |
+
+There is no separate "on" and "off" call. The radio is always listening, except for the few ms it spends sending. Inside `radio.c` two small helpers do the switching: `rx_start()` turns listening on and `radio_disable()` turns the radio idle.
+
+(`radio.c` itself is built on Nordic's `nrf_radio` helpers, which are thin wrappers around the chip's registers.)
+
+### How we get Coded PHY
+
+One line picks the mode:
+
+```c
+nrf_radio_mode_set(NRF_RADIO, NRF_RADIO_MODE_BLE_LR125KBIT);
+```
+
+From then on the chip does the long-range work by itself. We did not write any of it.
+
+| The chip does | We only set |
+|---|---|
+| Sends each bit as 8 symbols, with error-correcting coding, so weak signals still decode | Frequency: 2476 MHz |
+| Adds the preamble so a receiver can lock on | Power: +8 dBm |
+| Scrambles the bits with a fixed pattern (whitening; not encryption) | Our own 4-byte address |
+| Computes the checksum (CRC) when sending and checks it when receiving | Checksum size: 3 bytes |
+| Measures signal strength (RSSI) | Largest packet: 200 bytes |
+
+### RADIO peripheral data path
+
+On transmit, EasyDMA reads packet bytes from RAM; the RADIO peripheral assembles the packet, adds CRC and whitening, then sends it. On receive, it reverses that path, checks the CRC and writes the packet bytes into RAM. Address matching and RSSI measurement are handled by the peripheral too.
+
+![nRF54L15 RADIO peripheral data path between RAM, packet assembly, CRC, whitening, transceiver, and antenna](assets/radio-peripheral-data-path.png)
+
+### Where it stops being Bluetooth
+
+Bluetooth is built in layers. We borrow only the bottom one.
+
+| Bluetooth layer | Do we use it? |
+|---|---|
+| Physical layer: how bits become radio waves (Coded PHY) | Yes, done by the chip |
+| Link layer: advertising, connections, channel rules, timings | No, we have our own rules |
+| Everything above | No |
+
+So a phone cannot see these packets, and ordinary Bluetooth traffic never reaches our code, because it does not carry our address.
+
+## 2. The packet on air
+
+| Part | Size | Who fills it |
+|---|---|---|
+| Preamble | 80 µs | Chip |
+| Address | 4 bytes | Chip, from our setting |
+| Coding indicator and terminator | 5 bits | Chip |
+| Length | 1 byte | `radio.c` |
+| **Payload** | **0 to 200 bytes** | **The mesh** |
+| Checksum (CRC) | 3 bytes | Chip |
+| Terminator | 3 bits | Chip |
+
+The mesh only ever sees the payload. A damaged packet fails the checksum and is dropped by the chip, so the mesh never sees it.
+
+## 3. The node table and the bundle
+
+**Table.** Every node keeps a table with 16 rows, one per node. A row is the latest reading known for that node.
+
+| Field in a row | Size | Meaning |
+|---|---|---|
+| Counter | 1 byte | Goes up by 1 with every new reading. Only the node that owns the row changes it. |
+| Weight | 4 bytes | Grams. |
+| Battery | 1 byte | Percent. |
+| Ack | 1 byte | For commands (step 6). |
+
+Each node also remembers, for every row, how long ago it last changed. That is never sent.
+
+**Bundle.** A bundle is the whole table packed into one payload. Every packet in this mesh is a bundle.
+
+| Part | Size | Meaning |
+|---|---|---|
+| Sender ID | 1 byte | Who sent this bundle. |
+| Bitmap | 2 bytes | One bit per row: is this row real, or does the sender know nothing about that node? |
+| 16 rows | 7 bytes each | The table. |
+
+That is 115 bytes, always. It takes about 8 ms to send.
+
+### Single-packet airtime estimate
+
+The 115-byte bundle plus the 1-byte length field is 928 bits. With S=8 coding at 1 Msym/s, that data takes 7.424 ms; adding 592 µs for the other packet fields gives **8.016 ms on air**. Including the RX disable, TX ramp-up, TX disable, and RX ramp-up values shown gives an estimated **8.099 ms when the transmitting node cannot receive**, before software overhead. Those transition values come from BLE 1M timing references; Nordic does not list them specifically for Coded 125 kbps, so treat 8.099 ms as an estimate until measured on this mode.
+
+![Updated handwritten Coded PHY packet airtime calculation, including radio transition timing](assets/single-packet-airtime.jpg)
+
+## 4. The mesh rules
+
+There are no routes and no destination addresses. Every node just keeps telling its neighbours what is in its table.
+
+1. **A node only writes its own row.** Once a second it takes a reading and adds 1 to its counter.
+2. **Every node broadcasts its bundle** once per frame (160 ms).
+3. **Whoever hears a bundle compares it row by row with its own table.** A higher counter means newer, so that row replaces the stored one.
+4. **A node never accepts its own row from someone else.**
+
+So a new reading spreads one hop per bundle until every node has it:
 
 ```mermaid
 sequenceDiagram
@@ -33,58 +137,65 @@ sequenceDiagram
     Note over N2: row 2 is my own, ignore
 ```
 
-Because nothing depends on a fixed path, any node can move and the data finds whatever route exists.
+Nothing depends on a fixed path, so a node can move and the data finds whatever route exists.
 
-### The bundle
+**Freshness details**
 
-```
-byte 0      bytes 1-2          then 16 rows of 7 bytes                      = 115 bytes
-sender ID | bitmap of rows   | row 0 | row 1 | ... | row 15
-            that are real
+- **Counter, not clock.** The counter wraps from 255 to 0. The comparison allows for that, so 2 counts as newer than 250.
+- **Age.** The time since a node's copy of a row last changed. This is `age(ms)` in `show`. It is the time since the row arrived here, not since the reading was taken.
+- **Stale.** A row older than 5 s is marked `STALE`: nothing newer has arrived by any route.
+- **Reboot.** A restarted node counts from 0 again. Once its old row is stale, any different counter is accepted.
 
-row: counter | weight (4 bytes, grams) | battery % | ack
-```
+## 5. The sync plan
 
-Rows the sender knows nothing about are still in the packet, but their bitmap bit is 0 and they are skipped.
+This part is designed and being written. It has not run on hardware yet. Today each node sends once per frame at whatever moment it happened to boot, so packets sometimes collide.
 
-### Freshness and stale rows
+**The idea: take turns.** Time is cut into frames of 160 ms. A frame has 16 slots of 10 ms. A node sends only in the slot with its own number, so two nodes never talk at once.
 
-- **Counter, not clock.** The counter is one byte and wraps from 255 to 0; the comparison allows for that, so 2 counts as newer than 250.
-- **Age.** Each node times how long ago its copy of a row last changed. This is the `age(ms)` column in `show`. It is local and never sent. It is the time since the row reached this node, not the time since the reading was taken.
-- **Stale.** A row whose age passes 5 s is marked `STALE`: no newer reading has arrived by any route.
-- **Reboot.** A node that restarts begins counting from 0 again. Once its old row has gone stale, any different counter is accepted.
+| Slot | 0 | 1 | 2 | ... | 15 |
+|---|---|---|---|---|---|
+| Who sends | Node 0 | Node 1 | Node 2 | ... | Node 15 |
 
-### Not there yet
+**How a node finds its slot.** Every bundle carries the sender's ID. If I hear node 3's bundle end, I know slot 3 began about 8 ms earlier, so I know where every other slot is, including mine. Nodes never change their clocks. Each one keeps a single number, "where slot 0 begins on my clock", and updates it from every bundle it hears.
 
-Nodes currently send at slightly random moments, so packets sometimes collide. Time slots (step 5) fix that. Commands from the receiver (step 6) will travel the same way, in the receiver's own row, with the `ack` byte as the reply.
+**Who is allowed to send**
+
+- **Node 0 always sends.** It is the only node that may start talking into silence.
+- **Every other node sends only while its row for node 0 is fresh** (changed within the last 10 s). If the receiver is gone, the whole mesh goes quiet and just listens.
+- **When node 0 comes back**, its neighbours hear it and start again, then their neighbours, one hop per frame.
+- **At boot, node 0 listens for a few frames first** and joins the existing timing if a mesh is already running.
+
+**Known weak spot.** If a group of nodes walks away together and comes back, or node 0 leaves for a short while, two timings can exist for a moment. The result is some collisions until it settles, not a dead mesh.
+
+**Power.** Radios are always on for now. Going quiet saves little by itself, because listening costs about as much as sending. Slots are what will later allow nodes to sleep between turns.
 
 ## Status
 
 | Step | What | State |
 |---|---|---|
-| 1 | Radio layer: send and receive raw Coded PHY packets | Written, builds, runs on hardware. |
-| 2 | Node ID stored in flash, `id` shell commands | Written, builds, runs on hardware. |
-| 3 | Per-node table, bundles, fake weights (unsynced) | Passed on hardware |
+| 1 | Radio layer: send and receive raw Coded PHY packets | Passed on hardware |
+| 2 | Node ID stored in flash, `id` commands | Passed on hardware |
+| 3 | Table, bundles, fake weights | Passed on hardware |
 | 4 | Relay tester (`block <id>`, `via` and `rssi` columns) | Passed on hardware |
-| 5 | Time slots and sync | Planned |
+| 5 | Time slots and sync | Skeleton in place, logic being written |
 | 6 | Commands with acknowledgement | Planned |
 | 7 | Channel hopping | Planned |
 
-### Hardware progress: radio link
+### Radio link (step 1)
 
-Two boards set to node_id 0 and node_id 1 are exchanging packets, with no transmit errors in this run (RSSI around -58 dBm).
+Two boards exchanging packets, no transmit errors, RSSI around -58 dBm.
 
 ![Two-board radio link test showing packet counts and RSSI](assets/radio-link-test.png)
 
-### Hardware progress: mesh table
+### Mesh table (step 3)
 
-Step 3 passed on two boards. The `show` output displays each node's weight, battery, count, age, and stale status.
+Two boards, each showing both rows with weight, battery, count and age.
 
 ![Two-board mesh table output with weight, battery, count, age, and stale status](assets/step-3-mesh-table.png)
 
-### Hardware progress: relaying
+### Relaying (step 4)
 
-Step 4 passed on three boards on a desk. Board 0 ignores node 2 (`block 2`) and board 2 ignores node 0 (`block 0`), so the two can only learn about each other through board 1. Left to right: boards 0, 1 and 2. Board 0 shows node 2 as `via 1` and board 2 shows node 0 as `via 1`, both with rising counts. When node 2 stops, it turns `STALE` on the others.
+Three boards on a desk, left to right: 0, 1 and 2. Board 0 ignores node 2 and board 2 ignores node 0, so they can only learn about each other through board 1. Each shows the other as `via 1` with a rising count. When node 2 stops, it turns `STALE` on the others.
 
 ![Three-board relay test: boards 0 and 2 block each other and still see each other's rows via board 1](assets/step-4-relay-test.webp)
 
@@ -94,13 +205,13 @@ This proves one relay hop in both directions. It does not prove more than two ho
 
 | Topic | Decision |
 |---|---|
-| Stack | Write custom protocol, not Zephyr Bluetooth Mesh |
-| Radio | Use Nordic radio HAL directly, Coded PHY 125 kbps |
-| Spreading data | Gossip bundles: each node broadcasts its table of the freshest reading it knows for every node |
-| Freshness | Each node numbers its own readings with a counter. A higher counter replaces a lower one. No clock involved. |
-| Collisions | Time slots: 160 ms frame, 16 slots of 10 ms, slot number = node ID |
-| Sync | Hearing any packet tells you where the frame is. On disagreement, follow the timing of the lowest ID. |
-| Channel | Fixed (2476 MHz) first, hopping per frame later |
+| Stack | Our own protocol, not Zephyr Bluetooth Mesh |
+| Radio | Coded PHY 125 kbps, driven directly through Nordic's `nrf_radio` helpers |
+| Spreading data | Every node broadcasts its whole table (gossip) |
+| Freshness | A counter per node. Higher replaces lower. No clock involved. |
+| Collisions | Time slots: 160 ms frame, 16 slots of 10 ms, slot = node ID |
+| Sync | Any heard bundle sets the timing. Node 0 always sends; others only while node 0's row is fresh. |
+| Channel | Fixed at 2476 MHz first, hopping later |
 | Node ID | 0 to 15, set once with a shell command, kept in flash. One binary for all boards. |
 | Receiver interface | Zephyr shell over the DK's USB serial port |
 
@@ -110,15 +221,17 @@ This proves one relay hop in both directions. It does not prove more than two ho
 src/
   app/
     main.c            Start-up.
-    shell_cmds.c      Commands typed over USB serial (`id`, `show`).
+    shell_cmds.c      Commands typed over USB serial (id, show).
   radio/
     radio.c/.h        The only code that touches the radio hardware.
   mesh/
-    mesh.c/.h         Per-node table and the bundles that spread it.
+    mesh.c/.h         The table and the bundles that spread it.
+    sync.c/.h         When this node sends (slots). In progress.
     node_id.c/.h      Node ID, loaded from and saved to flash.
   test/
     test_weights.c/.h Fake weight readings, test only.
-    relay_test.c/.h   Relay testing only: `block`, `via` and `rssi` columns.
+    relay_test.c/.h   Relay testing only: block, via and rssi.
+    sync_test.c/.h    Sync testing only: the rx command.
 prj.conf              Build configuration.
 Kconfig               Defines the CONFIG_RELAY_TEST switch.
 ```
@@ -127,13 +240,16 @@ The relay test tools are built only when `CONFIG_RELAY_TEST=y` in `prj.conf`. Se
 
 ## Shell commands
 
+Open a serial terminal on each board at 115200 baud.
+
 | Command | What it does |
 |---|---|
 | `id` | Show this board's ID. |
 | `id set <n>` | Store the ID (0 to 15) in flash. 0 is the receiver. |
 | `show` | Print the table 5 times, one second apart. |
-| `block <id>` | Relay test: ignore every packet sent by that node, as if it were out of range. Cleared by a reboot. `block` alone lists what is blocked. |
+| `block <id>` | Relay test: ignore every packet from that node, as if it were out of range. Cleared by a reboot. `block` alone lists what is blocked. |
 | `unblock <id>` | Relay test: hear that node again. |
+| `rx` | Sync test: measure for 5 s how many bundles and readings this board received from each node, and how many it missed. |
 
 Columns of `show`:
 
@@ -144,33 +260,25 @@ Columns of `show`:
 | `via` | Relay test: `direct` if the row came from the node itself, otherwise the ID of the board that passed it on. `-` for the board's own row. |
 | `rssi` | Relay test: signal strength in dBm of the last packet heard from that node's own radio. Blocked packets do not count. |
 
-Planned: `mesh/sync.c` (slots).
+## nRF54L15 radio timing reference
 
-```
-main.c / shell
-      │
-   mesh layer        table and bundles
-      │
-   radio.c           radio_init(), radio_send(), receive callback
-      │
-   RADIO hardware
-```
+RADIO task timings from Nordic's [nRF54L15 radio timing specification](https://docs.nordicsemi.com/r/bundle/ps_nrf54l15/page/_tmp/nrf54l15/autodita/radio/parameters.radio_timing.html?contentId=eBoA15iVbOySpRZW~tBO5A); values are typical unless marked maximum. TXEN/RXEN to READY is ramp-up time after the channel frequency is configured. “Fast” means fast ramp-up is enabled.
 
-## The radio layer
+| Mode | Operation | Spec value |
+|---|---|---:|
+| BLE 1M | TXEN → READY, normal ramp-up (150 µs TIFS condition) | 140 µs |
+| BLE 1M | TXEN → READY, fast ramp-up (150 µs TIFS condition) | 40 µs |
+| BLE 1M | RXEN → READY, normal ramp-up | 134 µs |
+| BLE 1M | RXEN → READY, fast ramp-up | 40 µs |
+| BLE 1M | TX DISABLE → DISABLED | 2 µs |
+| BLE 1M | RX DISABLE → DISABLED | 1 µs |
+| BLE 2M | TX / RX DISABLE → DISABLED | 2 / 1 µs |
+| IEEE 802.15.4 | TXEN → READY, normal / fast ramp-up | 130 / 40 µs |
+| IEEE 802.15.4 | RXEN → READY, normal / fast ramp-up | 130 / 40 µs |
+| IEEE 802.15.4 | TX / RX DISABLE → DISABLED | 18 / 0.2 µs |
+| IEEE 802.15.4 | RX-to-TX turnaround, maximum | 17 µs |
 
-- `radio_init(cb)` starts the crystal clock, configures the radio and starts listening.
-- `radio_send(data, len)` stops listening, sends one packet (up to 200 bytes), then listens again. It blocks for a few ms.
-- `cb(data, len, rssi)` is called from the interrupt for every packet that passes the checksum.
-
-Packet on air:
-
-```
-preamble | address (4 B) | CI | TERM1 | length (1 B) | payload (0–200 B) | CRC (3 B) | TERM2
-```
-
-Our code only fills length and payload; the hardware adds the rest. The address is our own, so ordinary Bluetooth traffic is ignored. The CRC lets the receiver drop damaged packets. Whitening scrambles the bits with a fixed pattern so the receiver stays locked; it is not encryption.
-
-Settings at the top of `radio.c`: channel 76 (2476 MHz), transmit power +8 dBm.
+These are radio startup/turnaround timings, not packet airtime or mesh latency. The BLE figures above are for 1M/2M, **not** the project's current BLE Coded 125 kbps mode; use the matching mode's specification when budgeting Coded PHY timing.
 
 ## Build and flash
 
@@ -183,13 +291,11 @@ west build -b nrf54l15dk/nrf54l15/cpuapp
 west flash
 ```
 
-Add `--pristine` to the build if `prj.conf` changed in a way that affects flash storage.
+Add `--pristine` if `prj.conf` or `Kconfig` changed.
 
-## Checking steps 1 and 2 on hardware
+## Checking it on hardware
 
-Open a serial terminal on each board at 115200 baud.
-
-1. Flash two boards. Each prints `radio up`, then `TX count=N err=0` every second, and `RX len=4 count=N rssi=-xx dBm` for the other board's packets.
-2. Type `id`: a fresh board answers "ID not set".
-3. Type `id set 3`, power-cycle, and the boot line reads `node id: 3`.
-
+1. Flash two boards. On each, type `id set 0` and `id set 1`, then power-cycle. The boot line reads `node id: 0` or `node id: 1`.
+2. Type `show` on either board. Both rows appear, with weights near 0 to 99 and 1000 to 1099 and counts rising each second.
+3. Unplug one board. Its row turns `STALE` on the other after 5 s, and recovers when it is plugged back in.
+4. For relaying, use three boards and follow the step 4 description above.

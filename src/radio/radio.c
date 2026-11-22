@@ -12,22 +12,23 @@
 #include <hal/nrf_power.h>
 #include <nrf_erratas.h>
 
-/* 2476 MHz: above Wi-Fi channel 11, not a BLE advertising channel. */
+/* 2476 MHz: above Wi-Fi channel 11, not a BLE advertising channel */
 #define RADIO_CHANNEL 76
 #define RADIO_TX_POWER NRF_RADIO_TXPOWER_POS8DBM
 
-/* Our own network address, so we never decode ordinary BLE packets. */
-#define RADIO_ADDR_BASE 0x00C5A3E7 /* low 3 bytes used */
+/* Our own network address, so we only decode our packets */
 #define RADIO_ADDR_PREFIX 0x9B
+#define RADIO_ADDR_BASE   0xC5A3E7
+/* Access address = 0x9BC5A3E7 */
 
-/* Same checksum polynomial as BLE (24 bit). */
+/* Same checksum polynomial as BLE (24 bit) */
 #define RADIO_CRC_POLY 0x00065B
 #define RADIO_CRC_INIT 0x555555
 
-/* Longest packet is ~17 ms on air at 125 kbps. */
+/* Longest packet is ~17 ms on air at 125 kbps */
 #define STATE_TIMEOUT_US 30000
 
-/* Byte 0 is the length field, payload follows. */
+/* Byte 0 is the length field, payload follows */
 static uint8_t tx_buf[1 + RADIO_MAX_PAYLOAD];
 static uint8_t rx_buf[1 + RADIO_MAX_PAYLOAD];
 
@@ -61,12 +62,13 @@ static int hfxo_start(void)
 		}
 	} while (err);
 
-#if NRF54L_ERRATA_20_PRESENT
-	if (nrf54l_errata_20())
-	{
-		nrf_power_task_trigger(NRF_POWER, NRF_POWER_TASK_CONSTLAT);
-	}
-#endif
+	// errata 20 bug workaround if present on chip
+	#if NRF54L_ERRATA_20_PRESENT
+		if (nrf54l_errata_20())
+		{
+			nrf_power_task_trigger(NRF_POWER, NRF_POWER_TASK_CONSTLAT);
+		}
+	#endif
 
 	return 0;
 }
@@ -74,10 +76,10 @@ static int hfxo_start(void)
 /* Stop whatever the radio is doing and wait until it is idle. */
 static int radio_disable(void)
 {
-	nrf_radio_shorts_set(NRF_RADIO, 0);
-	nrf_radio_int_disable(NRF_RADIO, ~0);
-	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
-	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
+	nrf_radio_shorts_set(NRF_RADIO, 0);							/* disable all shorts */
+	nrf_radio_int_disable(NRF_RADIO, ~0); 						/* disable all interrupts */
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED); /* clear any pending events */
+	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);  /* trigger disable task */
 
 	for (int i = 0; i < STATE_TIMEOUT_US / 10; i++)
 	{
@@ -96,45 +98,47 @@ static void radio_configure(void)
 {
 	nrf_radio_packet_conf_t conf;
 
-	nrf_radio_mode_set(NRF_RADIO, NRF_RADIO_MODE_BLE_LR125KBIT);
-	nrf_radio_fast_ramp_up_enable_set(NRF_RADIO, true);
+	nrf_radio_mode_set(NRF_RADIO, NRF_RADIO_MODE_BLE_LR125KBIT); /* coded PHY */
+	nrf_radio_fast_ramp_up_enable_set(NRF_RADIO, true);			 /* ramp up in 40 us instead of 130 us */
 
 	memset(&conf, 0, sizeof(conf));
 	conf.lflen = 8;									  /* 1-byte length field */
 	conf.plen = NRF_RADIO_PREAMBLE_LENGTH_LONG_RANGE; /* coded PHY preamble */
 	conf.cilen = 2;									  /* coding indicator */
 	conf.termlen = 3;								  /* coded PHY terminator */
-	conf.maxlen = RADIO_MAX_PAYLOAD;
-	conf.statlen = 0;
-	conf.balen = 3; /* 3 base + 1 prefix */
-	conf.big_endian = false;
+	conf.maxlen = RADIO_MAX_PAYLOAD;				  /* max payload length */
+	conf.statlen = 0;								  /* no static length field */
+	conf.balen = 3; 								  /* 3 base + 1 prefix */
+	conf.big_endian = false;						
 	conf.whiteen = true;
-	nrf_radio_packet_configure(NRF_RADIO, &conf);
 
-	nrf_radio_crc_configure(NRF_RADIO, RADIO_CRCCNF_LEN_Three,
-							NRF_RADIO_CRC_ADDR_SKIP, RADIO_CRC_POLY);
+	nrf_radio_packet_configure(NRF_RADIO, &conf);
+	nrf_radio_crc_configure(NRF_RADIO, RADIO_CRCCNF_LEN_Three,NRF_RADIO_CRC_ADDR_SKIP, RADIO_CRC_POLY);
 	nrf_radio_crcinit_set(NRF_RADIO, RADIO_CRC_INIT);
 
 	nrf_radio_base0_set(NRF_RADIO, RADIO_ADDR_BASE);
 	nrf_radio_prefix0_set(NRF_RADIO, RADIO_ADDR_PREFIX);
+
 	nrf_radio_txaddress_set(NRF_RADIO, 0);
 	nrf_radio_rxaddresses_set(NRF_RADIO, 1);
 
-	nrf_radio_frequency_set(NRF_RADIO, 2400 + RADIO_CHANNEL);
-	nrf_radio_txpower_set(NRF_RADIO, RADIO_TX_POWER);
+	nrf_radio_frequency_set(NRF_RADIO, 2400 + RADIO_CHANNEL);	/* radio frequency: 2476 MHz */
+	nrf_radio_txpower_set(NRF_RADIO, RADIO_TX_POWER);			/* max transmit power: +8 dBm */
 }
 
-/* Radio must be idle. Listens continuously; re-arms itself after each packet. */
+/* Radio must be idle. Listens continuously; restarts itself after each packet. */
 static void rx_start(void)
 {
-	nrf_radio_packetptr_set(NRF_RADIO, rx_buf);
+	nrf_radio_packetptr_set(NRF_RADIO, rx_buf);	/* points PACKETPTR to RX buffer */
+
 	nrf_radio_shorts_set(NRF_RADIO,
-						 NRF_RADIO_SHORT_READY_START_MASK |
-							 NRF_RADIO_SHORT_END_START_MASK |
-							 NRF_RADIO_SHORT_ADDRESS_RSSISTART_MASK);
-	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_CRCOK);
-	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_CRCOK_MASK);
-	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_RXEN);
+						 NRF_RADIO_SHORT_READY_START_MASK 	 |	  /* start receiving when ready */
+						 NRF_RADIO_SHORT_PHYEND_START_MASK   | 	  /* trigger start after PHY end */
+						 NRF_RADIO_SHORT_ADDRESS_RSSISTART_MASK); /* sample RSSI when address received */
+
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_CRCOK); 	/* clear any pending events */
+	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_CRCOK_MASK);  /* enable interrupt on CRCOK event */
+	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_RXEN);		/* trigger receive mode */
 }
 
 static void radio_isr(const void *arg)
@@ -195,7 +199,7 @@ int radio_send(const uint8_t *data, uint8_t len)
 		return -EMSGSIZE;
 	}
 
-	/* Leave receive mode. */
+	/* Disable RX mode */
 	err = radio_disable();
 	if (err)
 	{
@@ -205,15 +209,18 @@ int radio_send(const uint8_t *data, uint8_t len)
 
 	tx_buf[0] = len;
 	memcpy(&tx_buf[1], data, len);
-	nrf_radio_packetptr_set(NRF_RADIO, tx_buf);
+
+	nrf_radio_packetptr_set(NRF_RADIO, tx_buf); /* points PACKETPTR to TX buffer */
 
 	/* Ramp up, send, switch off: all chained in hardware. */
 	nrf_radio_shorts_set(NRF_RADIO,
-						 NRF_RADIO_SHORT_READY_START_MASK |
-							 NRF_RADIO_SHORT_PHYEND_DISABLE_MASK);
-	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
-	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_TXEN);
+						 NRF_RADIO_SHORT_READY_START_MASK |		/* start sending when ready */
+						 NRF_RADIO_SHORT_PHYEND_DISABLE_MASK);  /* disable radio after PHY end */
 
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED); /* clear any pending events */
+	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_TXEN);	 	/* trigger transmit mode */
+
+	/* Wait for the radio to finish sending. */
 	for (int i = 0; i < STATE_TIMEOUT_US / 10; i++)
 	{
 		if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_DISABLED))
