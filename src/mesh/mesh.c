@@ -7,9 +7,11 @@
 
 #include "mesh.h"
 #include "radio.h"
-#include "relay_test.h" /* Relay testing only. Empty when CONFIG_RELAY_TEST=n. */
 #include "sync.h"
-#include "sync_test.h" /* Sync testing only. Empty when CONFIG_SYNC_TEST=n. */
+
+#include "relay_test.h"
+#include "sync_test.h"
+#include "radio_timing_test.h"
 
 BUILD_ASSERT(MESH_BUNDLE_LEN <= RADIO_MAX_PAYLOAD);
 BUILD_ASSERT(NODE_MAX_NODES <= 16, "the bundle bitmap is 2 bytes");
@@ -39,7 +41,7 @@ static void bundle_body_add(uint8_t id, uint8_t *buf)
 
 	// All 7 bytes for this node id
 
-	buf[index]     = table[id].row.counter;
+	buf[index] = table[id].row.counter;
 	buf[index + 1] = table[id].row.weight0;
 	buf[index + 2] = table[id].row.weight1;
 	buf[index + 3] = table[id].row.weight2;
@@ -55,13 +57,13 @@ static void bundle_body_get(uint8_t id, const uint8_t *buf, struct mesh_row *row
 
 	// All 7 bytes for this node id
 
-	row->counter	 = buf[index];
-	row->weight0	 = buf[index + 1];
-	row->weight1	 = buf[index + 2];
-	row->weight2	 = buf[index + 3];
-	row->weight3 	 = buf[index + 4];
+	row->counter = buf[index];
+	row->weight0 = buf[index + 1];
+	row->weight1 = buf[index + 2];
+	row->weight2 = buf[index + 3];
+	row->weight3 = buf[index + 4];
 	row->battery_pct = buf[index + 5];
-	row->ack 		 = buf[index + 6];
+	row->ack = buf[index + 6];
 }
 
 /* Should a received row replace the one we hold for node id? */
@@ -85,7 +87,7 @@ static bool row_is_newer(uint8_t id, const struct mesh_row *incoming)
 
 /*
  * Table to bytes. Filling buf (MESH_BUNDLE_LEN bytes) using the layout in mesh.h
- * and return the number of bytes to send. Returning 0 sends nothing. 
+ * and return the number of bytes to send. Returning 0 sends nothing.
  * Designed this way so it's easier to change bundle handling if needed.
  */
 static uint8_t bundle_build(uint8_t *buf)
@@ -152,11 +154,13 @@ static void bundle_merge(const uint8_t *buf, uint8_t len)
 
 		if (row_is_newer(i, &incoming))
 		{
-			// Sync testing only: must see the old row before it is replaced
+			/* Sync testing : must see the old row before it is replaced */
 			sync_test_reading(i, table[i].known, table[i].row.counter, incoming.counter);
 
 			row_store(i, &incoming); // Also sets known and restarts the stale timer
-			relay_test_learned(i, sender_id); // Relay testing only
+
+			/* Relay testing  */
+			relay_test_learned(i, sender_id);
 		}
 	}
 }
@@ -168,7 +172,7 @@ static void on_rx(const uint8_t *data, uint8_t len, int8_t rssi_dbm)
 	// Taken first, so it is as close as possible to the end of the packet
 	int64_t rx_end_us = sync_now_us();
 
-	// Relay testing only: drop packets from a blocked sender
+	/* Relay testing: drop packets from a blocked sender */
 	if (relay_test_rx(data, len, rssi_dbm))
 	{
 		return;
@@ -178,7 +182,9 @@ static void on_rx(const uint8_t *data, uint8_t len, int8_t rssi_dbm)
 	if (len == MESH_BUNDLE_LEN && data[0] < NODE_MAX_NODES)
 	{
 		sync_on_rx(data[0], rx_end_us);
-		sync_test_heard(data[0]); // Sync testing only
+
+		/* Sync testing */
+		sync_test_heard(data[0]);
 	}
 
 	/* Already in the radio interrupt, so nothing else touches the table. */
@@ -241,7 +247,7 @@ static void mesh_thread_fn(void *p1, void *p2, void *p3)
 
 		if (id >= NODE_MAX_NODES)
 		{
-			/* No ID yet: listen only. */
+			/* No ID yet: listen */
 			k_sleep(K_SECONDS(1));
 			continue;
 		}
@@ -254,6 +260,8 @@ static void mesh_thread_fn(void *p1, void *p2, void *p3)
 			continue; /* Quiet for now: keep listening, try again next frame. */
 		}
 
+		uint32_t send_start_us = k_cycle_get_32();
+
 		key = irq_lock();
 		len = bundle_build(buf);
 		irq_unlock(key);
@@ -262,7 +270,17 @@ static void mesh_thread_fn(void *p1, void *p2, void *p3)
 		{
 			int err = radio_send(buf, len);
 
-			sync_test_sent(err == 0); // Sync testing only
+			/* Radio timing testing  */
+			if (!err)
+			{
+				uint32_t send_end_us = k_cycle_get_32();
+				int64_t send_time_us = send_end_us - send_start_us;
+
+				radio_timing_test_send(send_time_us);
+			}
+
+			/* Sync testing  */
+			sync_test_sent(err == 0);
 		}
 	}
 }

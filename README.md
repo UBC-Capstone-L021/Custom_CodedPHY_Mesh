@@ -201,6 +201,12 @@ Three boards on a desk, left to right: 0, 1 and 2. Board 0 ignores node 2 and bo
 
 This proves one relay hop in both directions. It does not prove more than two hops or real range.
 
+### Radio timing (`txtime`)
+
+The 5-second test measured 29 sends: 8078 µs minimum, 8078 µs mean, and 8081 µs maximum. Against the calculated 8016 µs airtime, the slowest send leaves 1919 µs in the 10 ms slot. All sends passed.
+
+![Five-second radio timing test: 29 sends fit within the 10 ms slot](assets/radio-timing-test.png)
+
 ## Design decisions
 
 | Topic | Decision |
@@ -232,6 +238,7 @@ src/
     test_weights.c/.h Fake weight readings, test only.
     relay_test.c/.h   Relay testing only: block, via and rssi.
     sync_test.c/.h    Sync testing only: the rx command.
+    radio_timing_test.c/.h  Radio timing testing only: the txtime command.
 prj.conf              Build configuration.
 Kconfig               Defines the CONFIG_RELAY_TEST switch.
 ```
@@ -249,6 +256,7 @@ Open a serial terminal on each board at 115200 baud.
 | `show` | Print the table 5 times, one second apart. |
 | `block <id>` | Relay test: ignore every packet from that node, as if it were out of range. Cleared by a reboot. `block` alone lists what is blocked. |
 | `unblock <id>` | Relay test: hear that node again. |
+| `txtime` | Radio timing test: measure for 5 s how long each send takes, compared with the air time and the slot. |
 | `rx` | Sync test: measure for 5 s how many bundles and readings this board received from each node, and how many it missed. |
 
 Columns of `show`:

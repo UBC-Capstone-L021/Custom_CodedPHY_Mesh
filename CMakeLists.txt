@@ -24,3 +24,6 @@ target_sources_ifdef(CONFIG_RELAY_TEST app PRIVATE src/test/relay_test.c)
 
 # Sync testing only. Off when CONFIG_SYNC_TEST=n in prj.conf.
 target_sources_ifdef(CONFIG_SYNC_TEST app PRIVATE src/test/sync_test.c)
+
+# Radio timing testing only. Off when CONFIG_RADIO_TIMING_TEST=n in prj.conf.
+target_sources_ifdef(CONFIG_RADIO_TIMING_TEST app PRIVATE src/test/radio_timing_test.c)

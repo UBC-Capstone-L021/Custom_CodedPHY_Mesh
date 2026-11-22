@@ -6,4 +6,8 @@ config SYNC_TEST
 	bool "Sync testing tools: the rx command that counts received bundles. Testing only."
 	default n
 
+config RADIO_TIMING_TEST
+	bool "Radio timing tools: the txtime command that measures each send. Testing only."
+	default n
+
 source "Kconfig.zephyr"
