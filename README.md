@@ -55,7 +55,7 @@ From then on the chip does the long-range work by itself. We did not write any o
 
 On transmit, EasyDMA reads packet bytes from RAM; the RADIO peripheral assembles the packet, adds CRC and whitening, then sends it. On receive, it reverses that path, checks the CRC and writes the packet bytes into RAM. Address matching and RSSI measurement are handled by the peripheral too.
 
-![nRF54L15 RADIO peripheral data path between RAM, packet assembly, CRC, whitening, transceiver, and antenna](assets/radio-peripheral-data-path.png)
+![nRF54L15 RADIO peripheral data path between RAM, packet assembly, CRC, whitening, transceiver, and antenna](docs/img/radio-peripheral-data-path.png)
 
 ### Where it stops being Bluetooth
 
@@ -92,9 +92,17 @@ The mesh only ever sees the payload. A damaged packet fails the checksum and is 
 | Counter | 1 byte | Goes up by 1 with every new reading. Only the node that owns the row changes it. |
 | Weight | 4 bytes | Grams. |
 | Battery | 1 byte | Percent. |
-| Ack | 1 byte | For commands (step 6). |
 
 Each node also remembers, for every row, how long ago it last changed. That is never sent.
+
+**Command row.** One extra row carries one command from node 0 to one node, and the answer back.
+
+| Field | Size | Meaning |
+|---|---|---|
+| Counter | 1 byte | Command number. Only node 0 raises it: a new number is a new command. |
+| Type and status | 1 byte | Low 4 bits: none, zero, tare, cal. High 4 bits: empty, pending, done, failed. |
+| Target | 1 byte | The only node allowed to carry it out. 0xFF is kept free for "all nodes". |
+| Value | 4 bytes | For cal: the known weight in grams. |
 
 **Bundle.** A bundle is the whole table packed into one payload. Every packet in this mesh is a bundle.
 
@@ -102,15 +110,16 @@ Each node also remembers, for every row, how long ago it last changed. That is n
 |---|---|---|
 | Sender ID | 1 byte | Who sent this bundle. |
 | Bitmap | 2 bytes | One bit per row: is this row real, or does the sender know nothing about that node? |
-| 16 rows | 7 bytes each | The table. |
+| 16 rows | 6 bytes each | The table. |
+| Command row | 7 bytes | Always present. |
 
-That is 115 bytes, always. It takes about 8 ms to send.
+That is 106 bytes, always. It takes about 7.4 ms to send.
 
 ### Single-packet airtime estimate
 
-The 115-byte bundle plus the 1-byte length field is 928 bits. With S=8 coding at 1 Msym/s, that data takes 7.424 ms; adding 592 µs for the other packet fields gives **8.016 ms on air**. Including the RX disable, TX ramp-up, TX disable, and RX ramp-up values shown gives an estimated **8.099 ms when the transmitting node cannot receive**, before software overhead. Those transition values come from BLE 1M timing references; Nordic does not list them specifically for Coded 125 kbps, so treat 8.099 ms as an estimate until measured on this mode.
+The 106-byte bundle plus the 1-byte length field is 856 bits. With S=8 coding at 1 Msym/s, that data takes 6.848 ms; adding 592 µs for the other packet fields gives **7.440 ms on air**. Including the RX disable, TX ramp-up, TX disable, and RX ramp-up values shown gives an estimated **7.523 ms when the transmitting node cannot receive**, before software overhead. Those transition values come from BLE 1M timing references; Nordic does not list them specifically for Coded 125 kbps, so treat 7.523 ms as an estimate until measured on this mode. (The handwritten calculation below is for the older 115-byte bundle, 8.016 ms.)
 
-![Updated handwritten Coded PHY packet airtime calculation, including radio transition timing](assets/single-packet-airtime.jpg)
+![Updated handwritten Coded PHY packet airtime calculation, including radio transition timing](docs/img/single-packet-airtime.jpg)
 
 ## 4. The mesh rules
 
@@ -120,6 +129,7 @@ There are no routes and no destination addresses. Every node just keeps telling 
 2. **Every node broadcasts its bundle** once per frame (160 ms).
 3. **Whoever hears a bundle compares it row by row with its own table.** A higher counter means newer, so that row replaces the stored one.
 4. **A node never accepts its own row from someone else.**
+5. **The command row has its own rule.** A higher command counter wins. With the same counter, done or failed beats pending. So the command spreads out from node 0, the target carries it out once and marks it done, and that mark spreads back to node 0 the same way. A target never carries out a command that is already marked done, so a rebooted target does not run it twice.
 
 So a new reading spreads one hop per bundle until every node has it:
 
@@ -158,6 +168,10 @@ This part is designed and being written. It has not run on hardware yet. Today e
 
 **How a node finds its slot.** Every bundle carries the sender's ID. If I hear node 3's bundle end, I know slot 3 began about 8 ms earlier, so I know where every other slot is, including mine. Nodes never change their clocks. Each one keeps a single number, "where slot 0 begins on my clock", and updates it from every bundle it hears.
 
+For example, hearing node 4's bundle end at 60,016 µs places slot 0 at 12,000 µs. This node's next turn, in slot 7, begins at 82,000 µs.
+
+![Example of using a received bundle's end time to find slot 0 and the node's next send slot](docs/img/slot-timing-example.png)
+
 **Who is allowed to send**
 
 - **Node 0 always sends.** It is the only node that may start talking into silence.
@@ -167,7 +181,16 @@ This part is designed and being written. It has not run on hardware yet. Today e
 
 **Known weak spot.** If a group of nodes walks away together and comes back, or node 0 leaves for a short while, two timings can exist for a moment. The result is some collisions until it settles, not a dead mesh.
 
-**Power.** Radios are always on for now. Going quiet saves little by itself, because listening costs about as much as sending. Slots are what will later allow nodes to sleep between turns.
+**Power: the listen list.** Listening is where the battery goes: a node sends for about 7.5 ms per frame but could listen for 150 ms. So each node switches its radio on only for the slots worth hearing.
+
+- A **neighbour** is a node whose own bundle this board heard (relayed rows do not count).
+- In a normal frame the radio is on only in the neighbours' slots, and off in every other slot.
+- **Every 10th frame is a scan frame:** the radio is on in every slot. Anyone heard joins the list, so a node that walks into range is found within 1.6 s.
+- A neighbour **not heard for 5 frames in a row** (0.8 s) leaves the list. It moved away, or the mesh went quiet. A single lost packet does not drop it.
+- **Node 0 always listens in every slot.** It is the receiver, and it is the one that must hear a new node first.
+- The switch happens halfway through the gap between two slots' bundles (about 1.2 ms before a slot), so a slightly early or late bundle is never cut.
+
+When node 0 leaves and the mesh goes quiet, every list empties and nodes only listen in scan frames, 1 frame in 10. `show` prints the list as `listen: 1 2`. The two numbers are `LISTEN_SCAN_FRAMES` and `LISTEN_DROP_MISSES` in [listen.h](src/mesh/listen.h).
 
 ## Status
 
@@ -185,27 +208,27 @@ This part is designed and being written. It has not run on hardware yet. Today e
 
 Two boards exchanging packets, no transmit errors, RSSI around -58 dBm.
 
-![Two-board radio link test showing packet counts and RSSI](assets/radio-link-test.png)
+![Two-board radio link test showing packet counts and RSSI](docs/img/radio-link-test.png)
 
 ### Mesh table (step 3)
 
 Two boards, each showing both rows with weight, battery, count and age.
 
-![Two-board mesh table output with weight, battery, count, age, and stale status](assets/step-3-mesh-table.png)
+![Two-board mesh table output with weight, battery, count, age, and stale status](docs/img/step-3-mesh-table.png)
 
 ### Relaying (step 4)
 
 Three boards on a desk, left to right: 0, 1 and 2. Board 0 ignores node 2 and board 2 ignores node 0, so they can only learn about each other through board 1. Each shows the other as `via 1` with a rising count. When node 2 stops, it turns `STALE` on the others.
 
-![Three-board relay test: boards 0 and 2 block each other and still see each other's rows via board 1](assets/step-4-relay-test.webp)
+![Three-board relay test: boards 0 and 2 block each other and still see each other's rows via board 1](docs/img/step-4-relay-test.webp)
 
 This proves one relay hop in both directions. It does not prove more than two hops or real range.
 
 ### Radio timing (`txtime`)
 
-The 5-second test measured 29 sends: 8078 µs minimum, 8078 µs mean, and 8081 µs maximum. Against the calculated 8016 µs airtime, the slowest send leaves 1919 µs in the 10 ms slot. All sends passed.
+The 5-second test (115-byte bundle, before the command row) measured 29 sends: 8078 µs minimum, 8078 µs mean, and 8081 µs maximum. Against the calculated 8016 µs airtime, the slowest send leaves 1919 µs in the 10 ms slot. All sends passed.
 
-![Five-second radio timing test: 29 sends fit within the 10 ms slot](assets/radio-timing-test.png)
+![Five-second radio timing test: 29 sends fit within the 10 ms slot](docs/img/radio-timing-test.png)
 
 ## Design decisions
 
@@ -228,17 +251,23 @@ src/
   app/
     main.c            Start-up.
     shell_cmds.c      Commands typed over USB serial (id, show).
+    node_id.c/.h      Node ID, loaded from and saved to flash.
   radio/
     radio.c/.h        The only code that touches the radio hardware.
   mesh/
-    mesh.c/.h         The table and the bundles that spread it.
-    sync.c/.h         When this node sends (slots). In progress.
-    node_id.c/.h      Node ID, loaded from and saved to flash.
+    mesh.c/.h         The send thread and the receive handler. mesh.h is the public API.
+    table.c/.h        The per-node table and the bundle bytes that carry it.
+    sync.c/.h         When this node sends (slots).
   test/
     test_weights.c/.h Fake weight readings, test only.
     relay_test.c/.h   Relay testing only: block, via and rssi.
     sync_test.c/.h    Sync testing only: the rx command.
     radio_timing_test.c/.h  Radio timing testing only: the txtime command.
+docs/
+  PLAN.md             Step-by-step plan to the final product.
+  TESTING.md          Every test, with steps and expected numbers.
+  system-map.html     Picture of the whole firmware: start-up line, loops, shared data.
+  img/                Images used by these docs.
 prj.conf              Build configuration.
 Kconfig               Defines the CONFIG_RELAY_TEST switch.
 ```
@@ -258,6 +287,9 @@ Open a serial terminal on each board at 115200 baud.
 | `unblock <id>` | Relay test: hear that node again. |
 | `txtime` | Radio timing test: measure for 5 s how long each send takes, compared with the air time and the slot. |
 | `rx` | Sync test: measure for 5 s how many bundles and readings this board received from each node, and how many it missed. |
+| `range <m> [s]` | Range test: measure packet loss from each other board for `s` seconds (default 60) at `m` metres, and print one CSV line. `range csv` reprints every stop, `range clear` forgets them. Needs `CONFIG_RANGE_TEST=y` on both boards. See T18 in [TESTING.md](docs/TESTING.md). |
+| `cmd` | Show the command row this board holds: number, type, target, value, status. `show` prints the same line under the table. |
+| `cmd zero <id>`, `cmd tare <id>`, `cmd cal <id> <grams>` | Receiver only. Send a command to one node and wait up to 5 s for its answer. Prints `done` with the time it took, `refused`, or `no answer`. On no answer the command is withdrawn, so it cannot run late. For now the target only prints the command; it does not change the fake weight yet. |
 
 Columns of `show`:
 

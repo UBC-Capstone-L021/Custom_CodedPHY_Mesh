@@ -26,4 +26,14 @@ int radio_init(radio_rx_cb_t cb);
  */
 int radio_send(const uint8_t *data, uint8_t len);
 
+/*
+ * Stop listening for packets and turn off the radio only one thread calls this at a time.
+ */
+int radio_rx_off(void);
+
+/*
+ * Start listening for packets again only one thread can call this.
+ */
+void radio_rx_on(void);
+
 #endif /* RADIO_H_ */

@@ -22,5 +22,11 @@ static K_TIMER_DEFINE(weight_timer, tick, NULL);
 
 void test_weights_start(void)
 {
+	/* The range test uses the reading for its bundle number instead. */
+	if (IS_ENABLED(CONFIG_RANGE_TEST))
+	{
+		return;
+	}
+
 	k_timer_start(&weight_timer, K_SECONDS(1), K_SECONDS(1));
 }

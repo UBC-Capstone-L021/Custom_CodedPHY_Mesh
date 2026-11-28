@@ -3,12 +3,15 @@
 
 #include "mesh.h"
 #include "node_id.h"
+#include "ram_pwrdn.h"
 #include "test_weights.h"
 
 int main(void)
 {
-	int err;
+	power_down_unused_ram();
 
+	int err;
+	
 	err = node_id_init();
 	if (err) {
 		printk("node_id_init failed: %d\n", err);
